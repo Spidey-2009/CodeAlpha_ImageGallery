@@ -149,7 +149,7 @@ function renderGallery() {
     gallery.replaceChildren();
     filteredImages = images.filter(function (image) {
 
-        return currentCategory === "all" || image.category === currentCategory;
+        return matchesFilters(image);
 
     });
     if (filteredImages.length === 0) {
@@ -158,7 +158,7 @@ function renderGallery() {
         message.className = "empty-message";
         message.textContent = currentCategory === "uploads"
             ? "You have not uploaded any images yet. Use the upload box above to add some."
-            : "No images found.";
+            : (currentCategory === "favorites" ? "No favorites yet. Tap the heart on any image." : "No images found.");
         gallery.appendChild(message);
 
         return;
@@ -177,6 +177,12 @@ function renderGallery() {
         img.src = image.src;
         img.alt = image.title;
         img.loading = "lazy";
+        img.addEventListener("load", function () { img.classList.add("loaded"); });
+        img.addEventListener("error", function () {
+            if (img.src !== PLACEHOLDER) { img.src = PLACEHOLDER; }
+            img.classList.add("broken", "loaded");
+        });
+        if (img.complete && img.naturalWidth) { img.classList.add("loaded"); }
         if (image.adjust) {
 
             img.style.setProperty("--adjust-filter", buildFilter(image.adjust));
@@ -210,6 +216,7 @@ function renderGallery() {
             }
         });
         cell.appendChild(card);
+        cell.appendChild(createHeart(image));
         // Uploaded images can be adjusted or removed
         if (image.isUpload) {
 
@@ -280,6 +287,7 @@ function updateLightbox() {
     lightboxImage.alt = image.title;
     lightboxImage.style.filter = image.adjust ? buildFilter(image.adjust) : "";
     lightboxTitle.textContent = image.title;
+    setLightboxNote("");
     lightboxCategory.textContent = "Category: " + image.category;
     imageCounter.textContent =(currentIndex + 1) +" / " +filteredImages.length;
 }
@@ -292,6 +300,7 @@ function closeLightbox() {
         return;
     }
     lightbox.hidden = true;
+    stopSlideshow();
     lightbox.setAttribute("aria-hidden", "true");
     document.body.style.overflow = "";
     if ( previousFocusedElement && document.contains(previousFocusedElement)) {
@@ -432,10 +441,10 @@ function showUploadStatus(text, isError) {
     uploadStatus.classList.toggle("error", isError);
 }
 
-function addImages(fileList) {
+function addImagesNow(fileList, extraSkipped) {
 
     const files = Array.from(fileList);
-    const skipped = [];
+    const skipped = (extraSkipped || []).slice();
     let added = 0;
 
     if (files.length === 0) {
@@ -461,7 +470,7 @@ function addImages(fileList) {
         uploadCounter++;
 
         images.push({
-            id: "upload-" + uploadCounter,
+            id: "upload-" + Date.now() + "-" + uploadCounter,
             title: file.name.replace(/\.[^.]+$/, "") || "Untitled",
             category: "uploads",
             description: "Uploaded from your device",
@@ -471,6 +480,7 @@ function addImages(fileList) {
             isUpload: true,
             adjust: null
         });
+        saveUpload(images[images.length - 1], file, null);
 
         added++;
 
@@ -546,6 +556,9 @@ function removeImage(image) {
     URL.revokeObjectURL(image.original);
 
     images.splice(images.indexOf(image), 1);
+    dbDelete(image.id);
+    favorites.delete(String(image.id));
+    saveFavorites();
 
     renderGallery();
 }
@@ -558,7 +571,7 @@ uploadButton.addEventListener("click", function () {
 
 uploadInput.addEventListener("change", function () {
 
-    addImages(uploadInput.files);
+    queueImages(uploadInput.files);
 
     // Allows choosing the same file again later
     uploadInput.value = "";
@@ -586,7 +599,7 @@ uploadPanel.addEventListener("drop", function (event) {
 
     event.preventDefault();
     uploadPanel.classList.remove("dragging");
-    addImages(event.dataTransfer.files);
+    queueImages(event.dataTransfer.files);
 
 });
 
@@ -759,7 +772,7 @@ function saveEditor() {
 
     image.adjust = adjust;
 
-    function finish(newSrc) {
+    function finish(newSrc, editedBlob) {
 
         if (image.src !== image.original) {
 
@@ -768,6 +781,7 @@ function saveEditor() {
         }
 
         image.src = newSrc;
+        saveUpload(image, image.originalBlob, editedBlob);
 
         renderGallery();
 
@@ -783,7 +797,7 @@ function saveEditor() {
     // Rotate / flip is saved into the picture itself, the sliders are kept as filters
     if (adjust.rotation === 0 && !adjust.flipX && !adjust.flipY) {
 
-        finish(image.original);
+        finish(image.original, null);
 
         return;
     }
@@ -795,7 +809,7 @@ function saveEditor() {
 
     canvas.toBlob(function (blob) {
 
-        finish(blob ? URL.createObjectURL(blob) : image.original);
+        finish(blob ? URL.createObjectURL(blob) : image.original, blob || null);
 
     }, mimeType, 0.92);
 }
@@ -878,6 +892,329 @@ editorTitle.addEventListener("keydown", function (event) {
     }
 });
 // ============================================
+// 16B. EXTRAS: SEARCH, FAVORITES, SAVED UPLOADS, DOWNLOAD, SLIDESHOW, THEME
+// ============================================
+const PLACEHOLDER = "data:image/svg+xml;utf8," + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><rect width="400" height="300" fill="#1D2940"/>' +
+    '<text x="200" y="155" fill="#94A3B8" font-family="Arial" font-size="18" text-anchor="middle">Image unavailable</text></svg>');
+const SLIDE_MS = 3500;
+let searchQuery = "";
+let favorites = new Set();
+let slideTimer = null;
+
+try { favorites = new Set(JSON.parse(localStorage.getItem("vs-favorites") || "[]")); } catch (e) { favorites = new Set(); }
+
+function saveFavorites() {
+    try { localStorage.setItem("vs-favorites", JSON.stringify(Array.from(favorites))); } catch (e) { /* storage blocked */ }
+}
+
+function matchesFilters(image) {
+    const inCategory = currentCategory === "all" ||
+        (currentCategory === "favorites" ? favorites.has(String(image.id)) : image.category === currentCategory);
+    if (!inCategory) { return false; }
+    const q = searchQuery.trim().toLowerCase();
+    return !q || (image.title + " " + image.description).toLowerCase().includes(q);
+}
+
+document.getElementById("search-input").addEventListener("input", function (event) {
+    searchQuery = event.target.value;
+    renderGallery();
+});
+
+function createHeart(image) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "heart-btn";
+    function sync() {
+        const on = favorites.has(String(image.id));
+        button.classList.toggle("on", on);
+        button.textContent = on ? "\u2665" : "\u2661";
+        button.setAttribute("aria-pressed", String(on));
+        button.setAttribute("aria-label", (on ? "Remove from favorites: " : "Add to favorites: ") + image.title);
+    }
+    sync();
+    button.addEventListener("click", function () {
+        const key = String(image.id);
+        if (favorites.has(key)) { favorites.delete(key); } else { favorites.add(key); }
+        saveFavorites();
+        if (currentCategory === "favorites") { renderGallery(); } else { sync(); }
+    });
+    return button;
+}
+
+// ---- Saved uploads (IndexedDB) ----
+let dbPromise = null;
+function openDB() {
+    if (!dbPromise) {
+        dbPromise = new Promise(function (resolve, reject) {
+            const request = indexedDB.open("visualspace", 1);
+            request.onupgradeneeded = function () { request.result.createObjectStore("uploads", { keyPath: "id" }); };
+            request.onsuccess = function () {
+                const db = request.result;
+                db.onversionchange = function () { db.close(); dbPromise = null; };
+                db.onclose = function () { dbPromise = null; };
+                resolve(db);
+            };
+            request.onerror = function () { dbPromise = null; reject(request.error); };
+            request.onblocked = function () { dbPromise = null; reject(new Error("database blocked")); };
+        });
+    }
+    return dbPromise;
+}
+
+function dbRun(mode, work) {
+    return openDB().then(function (db) {
+        return new Promise(function (resolve, reject) {
+            const tx = db.transaction("uploads", mode);
+            const req = work(tx.objectStore("uploads"));
+            tx.oncomplete = function () { resolve(req ? req.result : undefined); };
+            tx.onerror = function () { reject(tx.error); };
+            tx.onabort = function () { reject(tx.error || new Error("transaction aborted")); };
+        });
+    });
+}
+
+function saveUpload(image, originalBlob, editedBlob) {
+    image.originalBlob = originalBlob;
+    image.editedBlob = editedBlob;
+    image.created = image.created || Date.now();
+    return dbRun("readwrite", function (store) {
+        return store.put({
+            id: image.id, title: image.title, description: image.description, type: image.type,
+            adjust: image.adjust, original: originalBlob, edited: editedBlob, created: image.created
+        });
+    }).catch(function () {
+        const note = "\"" + image.title + "\" could not be saved for your next visit (browser storage is full or blocked). It stays until you close the page.";
+        if (!uploadStatus.textContent.includes(note)) {
+            showUploadStatus((uploadStatus.textContent ? uploadStatus.textContent + " " : "") + note, true);
+        }
+    });
+}
+
+function dbDelete(id) {
+    return dbRun("readwrite", function (store) { return store.delete(id); }).catch(function () {});
+}
+
+function restoreUploads() {
+    return dbRun("readonly", function (store) { return store.getAll(); }).then(function (records) {
+        if (!records || records.length === 0) { return; }
+        records.sort(function (a, b) { return a.created - b.created; });
+        records.forEach(function (rec) {
+            const original = URL.createObjectURL(rec.original);
+            images.push({
+                id: rec.id, title: rec.title, category: "uploads", description: rec.description,
+                src: rec.edited ? URL.createObjectURL(rec.edited) : original, original: original,
+                type: rec.type, isUpload: true, adjust: rec.adjust,
+                originalBlob: rec.original, editedBlob: rec.edited, created: rec.created
+            });
+        });
+        renderGallery();
+    }).catch(function () {});
+}
+
+// ---- Upload validation: real decode, size limits ----
+const MAX_TOTAL_BYTES = 300 * 1024 * 1024;
+const MAX_PIXELS = 100 * 1000 * 1000;
+
+function uploadedBytes() {
+    return images.reduce(function (sum, item) {
+        return sum + (item.isUpload ? ((item.originalBlob && item.originalBlob.size) || 0) + ((item.editedBlob && item.editedBlob.size) || 0) : 0);
+    }, 0);
+}
+
+async function checkDecodable(file) {
+    if (window.createImageBitmap) {
+        try {
+            const bitmap = await createImageBitmap(file);
+            const pixels = bitmap.width * bitmap.height;
+            if (bitmap.close) { bitmap.close(); }
+            return pixels > MAX_PIXELS ? "huge" : "ok";
+        } catch (e) { /* fall back to an image element below */ }
+    }
+    return new Promise(function (resolve) {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = function () { URL.revokeObjectURL(url); resolve(img.naturalWidth * img.naturalHeight > MAX_PIXELS ? "huge" : "ok"); };
+        img.onerror = function () { URL.revokeObjectURL(url); resolve("bad"); };
+        img.src = url;
+    });
+}
+
+let uploadQueue = Promise.resolve();
+let uploadsRestorePromise = Promise.resolve();
+
+function queueImages(fileList) {
+    const files = Array.from(fileList);
+    uploadQueue = uploadQueue.then(function () {
+        return addImages(files);
+    }).catch(function (error) {
+        showUploadStatus("Upload could not be completed. Try again.", true);
+        console.error("Image upload queue failed:", error);
+    });
+    return uploadQueue;
+}
+
+async function addImages(fileList) {
+    const files = Array.from(fileList); // copy first: the input is cleared right after this call
+    await uploadsRestorePromise.catch(function () {});
+    if (files.length === 0) { return; }
+    const good = [], skipped = [];
+    let total = uploadedBytes();
+    showUploadStatus("Checking images...", false);
+    for (const file of files) {
+        if (!ALLOWED_TYPES.includes(file.type)) { skipped.push(file.name + " (unsupported file type)"); continue; }
+        if (file.size > MAX_FILE_SIZE) { skipped.push(file.name + " (larger than 20 MB)"); continue; }
+        if (total + file.size > MAX_TOTAL_BYTES) { skipped.push(file.name + " (300 MB upload limit reached)"); continue; }
+        const result = await checkDecodable(file);
+        if (result === "bad") { skipped.push(file.name + " (not a valid image)"); continue; }
+        if (result === "huge") { skipped.push(file.name + " (dimensions too large)"); continue; }
+        total += file.size;
+        good.push(file);
+    }
+    if (good.length > 0) { addImagesNow(good, skipped); }
+    else { showUploadStatus("Skipped: " + skipped.join(", ") + ".", true); }
+}
+
+// ---- Dialog focus trap (lightbox and editor) ----
+document.addEventListener("keydown", function (event) {
+    if (event.key !== "Tab") { return; }
+    const dialog = !editor.hidden ? editor : (!lightbox.hidden ? lightbox : null);
+    if (!dialog) { return; }
+    const items = Array.from(dialog.querySelectorAll('button, input, select, textarea, [href], [tabindex]:not([tabindex="-1"])'))
+        .filter(function (el) { return !el.disabled && el.getClientRects().length > 0; });
+    if (items.length === 0) { event.preventDefault(); return; }
+    const first = items[0], last = items[items.length - 1], active = document.activeElement;
+    if (!dialog.contains(active)) { event.preventDefault(); first.focus(); }
+    else if (event.shiftKey && active === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && active === last) { event.preventDefault(); first.focus(); }
+});
+
+// ---- Pause the slideshow while the tab is hidden ----
+let resumeSlideshow = false;
+document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+        if (slideTimer) { resumeSlideshow = true; stopSlideshow(); }
+    } else if (resumeSlideshow) {
+        resumeSlideshow = false;
+        if (!lightbox.hidden) { startSlideshow(); }
+    }
+});
+
+function setLightboxNote(text) {
+    const note = document.getElementById("lightbox-note");
+    if (note) { note.textContent = text; }
+}
+
+// ---- Lightbox: fallback, download, slideshow, swipe ----
+lightboxImage.addEventListener("error", function () {
+    if (lightboxImage.src !== PLACEHOLDER) { lightboxImage.src = PLACEHOLDER; }
+});
+
+function loadImage(src) {
+    return new Promise(function (resolve, reject) {
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = function () { resolve(img); };
+        img.onerror = reject;
+        img.src = src;
+    });
+}
+
+async function downloadImage(image) {
+    setLightboxNote("");
+    try {
+        const adjusted = image.adjust && buildFilter(image.adjust) !== buildFilter(DEFAULT_ADJUST);
+        let blob;
+        if (adjusted && "filter" in CanvasRenderingContext2D.prototype) {
+            const img = await loadImage(image.src);
+            const canvas = document.createElement("canvas");
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
+            const context = canvas.getContext("2d");
+            context.filter = buildFilter(image.adjust);
+            context.drawImage(img, 0, 0);
+            blob = await new Promise(function (resolve) { canvas.toBlob(resolve, "image/jpeg", 0.92); });
+        } else {
+            blob = await (await fetch(image.src)).blob();
+        }
+        const ext = (blob.type.split("/")[1] || "jpg").replace("jpeg", "jpg");
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = (image.title.replace(/[^\w\-]+/g, "_") || "image") + "." + ext;
+        link.click();
+        setTimeout(function () { URL.revokeObjectURL(link.href); }, 1000);
+    } catch (error) {
+        window.open(image.src, "_blank", "noopener");
+        setLightboxNote("Direct download is not available for this image, so it opened in a new tab (allow pop-ups if nothing appeared). Save it from there.");
+    }
+}
+
+const downloadButton = document.getElementById("download-btn");
+const slideshowButton = document.getElementById("slideshow-btn");
+const slideProgress = document.getElementById("slide-progress");
+
+downloadButton.addEventListener("click", function () {
+    if (filteredImages[currentIndex]) { downloadImage(filteredImages[currentIndex]); }
+});
+
+function restartProgress() {
+    slideProgress.classList.remove("running");
+    void slideProgress.offsetWidth;
+    slideProgress.classList.add("running");
+}
+
+function stopSlideshow() {
+    clearInterval(slideTimer);
+    slideTimer = null;
+    slideshowButton.innerHTML = "&#9654; Slideshow";
+    slideProgress.classList.remove("running");
+}
+
+function startSlideshow() {
+    slideshowButton.innerHTML = "&#10074;&#10074; Pause";
+    restartProgress();
+    slideTimer = setInterval(function () { showNextImage(); restartProgress(); }, SLIDE_MS);
+}
+
+slideshowButton.addEventListener("click", function () {
+    if (slideTimer) { stopSlideshow(); } else { startSlideshow(); }
+});
+
+[nextButton, previousButton].forEach(function (button) {
+    button.addEventListener("click", function () {
+        if (slideTimer) { stopSlideshow(); startSlideshow(); }
+    });
+});
+
+let touchStartX = null;
+lightbox.addEventListener("touchstart", function (event) { touchStartX = event.changedTouches[0].clientX; }, { passive: true });
+lightbox.addEventListener("touchend", function (event) {
+    if (touchStartX === null) { return; }
+    const dx = event.changedTouches[0].clientX - touchStartX;
+    touchStartX = null;
+    if (Math.abs(dx) > 50) { if (dx < 0) { showNextImage(); } else { showPreviousImage(); } }
+});
+
+// ---- Theme toggle and back-to-top ----
+const themeToggle = document.getElementById("theme-toggle");
+function syncThemeIcon() {
+    const light = document.documentElement.dataset.theme === "light";
+    themeToggle.innerHTML = light ? "&#9790;" : "&#9728;";
+}
+themeToggle.addEventListener("click", function () {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("vs-theme", next); } catch (e) {}
+    syncThemeIcon();
+});
+syncThemeIcon();
+
+const backTop = document.getElementById("back-top");
+window.addEventListener("scroll", function () { backTop.hidden = window.scrollY < 600; }, { passive: true });
+backTop.addEventListener("click", function () { window.scrollTo({ top: 0, behavior: "smooth" }); });
+
+// ============================================
 // 17. INITIALIZE APPLICATION
 // ============================================
 renderGallery();
+uploadsRestorePromise = restoreUploads();
