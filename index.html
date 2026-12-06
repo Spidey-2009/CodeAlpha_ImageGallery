@@ -17,6 +17,7 @@
     <title>VisualSpace | Image Gallery</title>
 
     <link rel="stylesheet" href="css/style.css">
+    <script>try{var t=localStorage.getItem("vs-theme");if(t){document.documentElement.dataset.theme=t}else if(matchMedia("(prefers-color-scheme: light)").matches){document.documentElement.dataset.theme="light"}}catch(e){}</script>
 </head>
 
 <body>
@@ -30,6 +31,8 @@
             <a href="#home" class="logo">
                 VisualSpace<span>.</span>
             </a>
+
+            <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Switch light or dark theme">&#9728;</button>
 
             <button class="menu-toggle"
                     id="menu-toggle"
@@ -150,6 +153,10 @@
                 </div>
 
 
+                <div class="search-bar">
+                    <input type="search" id="search-input" placeholder="Search by title or description..." aria-label="Search images">
+                </div>
+
                 <!-- FILTER BUTTONS -->
 
                 <div class="filter-buttons"
@@ -178,6 +185,8 @@
                             aria-pressed="false">
                         Technology
                     </button>
+
+                    <button class="filter-btn" data-category="favorites" aria-pressed="false">&hearts; Favorites</button>
 
                     <button class="filter-btn"
                             data-category="uploads"
@@ -272,6 +281,15 @@
                 <p id="lightbox-category"></p>
 
                 <p id="image-counter"></p>
+
+                <div class="lightbox-actions">
+                    <button type="button" class="tool-btn" id="slideshow-btn">&#9654; Slideshow</button>
+                    <button type="button" class="tool-btn" id="download-btn">Download</button>
+                </div>
+
+                <p class="lightbox-note" id="lightbox-note" role="status" aria-live="polite"></p>
+
+                <div class="slide-progress" id="slide-progress"></div>
 
             </div>
 
@@ -415,6 +433,8 @@
 
     </footer>
 
+
+    <button type="button" class="back-top" id="back-top" aria-label="Back to top" hidden>&uarr;</button>
 
     <!-- JAVASCRIPT -->
 
